@@ -40,7 +40,7 @@ jobs:
   # ---------------------------------------------------------------------------
   unsigned:
     name: Unsigned IPA
-    runs-on: macos-14
+    runs-on: macos-latest
     if: ${{ github.event_name == 'push' || github.event.inputs.build_type == 'unsigned' }}
     defaults:
       run:
