@@ -1,0 +1,198 @@
+                
+name: Build iOS IPA
+
+# Produces the .ipa on a macOS runner (GitHub-hosted), which is the only place
+# an iOS app can actually be compiled and signed.
+#
+#   * Unsigned IPA  -> runs automatically on push, no setup required.
+#                 Sign it afterwards with Sideloadly / AltStore.
+#   * Signed IPA    -> run manually (Actions > Run workflow > build_type: signed).
+#                 Requires the repository secrets listed in the README.
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_type:
+        description: "Which IPA to build"
+        required: true
+        default: unsigned
+        type: choice
+        options:
+          - unsigned
+          - signed
+  push:
+    branches: [main, master]
+    tags: ["v*"]
+    paths:
+      - "AndroidEmulatorIOS/**"
+      - ".github/workflows/build-ipa.yml"
+
+permissions:
+  contents: write   # needed only to publish an IPA to a Release on tag pushes
+
+concurrency:
+  group: ipa-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # Unsigned build: always available, zero configuration.
+  # ---------------------------------------------------------------------------
+  unsigned:
+    name: Unsigned IPA
+    runs-on: macos-14
+    if: ${{ github.event_name == 'push' || github.event.inputs.build_type == 'unsigned' }}
+    defaults:
+      run:
+        working-directory: AndroidEmulatorIOS
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Select newest installed Xcode
+        run: sudo xcode-select -s "$(ls -d /Applications/Xcode*.app | sort -V | tail -1)"
+
+      - name: Show toolchain versions
+        run: |
+          xcodebuild -version
+          swift --version || true
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Build unsigned IPA
+        run: ./build_ipa.sh
+
+      - name: Rename artifact with the build number
+        run: |
+          mv build/AndroidEmulator.ipa "build/AndroidEmulator-unsigned-${GITHUB_RUN_NUMBER}.ipa"
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: AndroidEmulator-unsigned-ipa
+          path: AndroidEmulatorIOS/build/AndroidEmulator-unsigned-*.ipa
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish IPA to GitHub Release (tags only)
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: AndroidEmulatorIOS/build/AndroidEmulator-unsigned-*.ipa
+
+      - name: Job summary
+        run: |
+          {
+            echo "### iOS IPA built (unsigned) :iphone:"
+            echo ""
+            echo "- Artifact: **AndroidEmulator-unsigned-ipa** (run ${GITHUB_RUN_NUMBER})"
+            echo "- Sign it with Sideloadly/AltStore before installing on a device."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # ---------------------------------------------------------------------------
+  # Signed build: manual trigger only, requires signing secrets.
+  # ---------------------------------------------------------------------------
+  signed:
+    name: Signed IPA
+    runs-on: macos-14
+    if: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.build_type == 'signed' }}
+    env:
+      BUILD_CERTIFICATE_BASE64: ${{ secrets.BUILD_CERTIFICATE_BASE64 }}
+      P12_PASSWORD: ${{ secrets.P12_PASSWORD }}
+      PROVISIONING_PROFILE_BASE64: ${{ secrets.PROVISIONING_PROFILE_BASE64 }}
+      KEYCHAIN_PASSWORD: ${{ secrets.KEYCHAIN_PASSWORD }}
+      TEAM_ID: ${{ secrets.TEAM_ID }}
+      EXPORT_METHOD: ${{ vars.EXPORT_METHOD }}
+    defaults:
+      run:
+        working-directory: AndroidEmulatorIOS
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Fail fast if signing secrets are missing
+        if: ${{ env.BUILD_CERTIFICATE_BASE64 == '' || env.PROVISIONING_PROFILE_BASE64 == '' || env.TEAM_ID == '' }}
+        run: |
+          echo "::error::Signed build requested but signing secrets are missing."
+          echo "Set these repository secrets: BUILD_CERTIFICATE_BASE64, P12_PASSWORD,"
+          echo "PROVISIONING_PROFILE_BASE64, KEYCHAIN_PASSWORD, TEAM_ID."
+          exit 1
+
+      - name: Select newest installed Xcode
+        run: sudo xcode-select -s "$(ls -d /Applications/Xcode*.app | sort -V | tail -1)"
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Import certificate and provisioning profile
+        run: |
+          KEYCHAIN="$RUNNER_TEMP/app-signing.keychain-db"
+          CERT="$RUNNER_TEMP/certificate.p12"
+          PROFILE="$RUNNER_TEMP/profile.mobileprovision"
+
+          echo -n "$BUILD_CERTIFICATE_BASE64" | base64 --decode -o "$CERT"
+          echo -n "$PROVISIONING_PROFILE_BASE64" | base64 --decode -o "$PROFILE"
+
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security import "$CERT" -P "$P12_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN"
+          security set-key-partition-list -S apple-tool:,apple: -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security list-keychain -d user -s "$KEYCHAIN"
+
+          mkdir -p "$HOME/Library/MobileDevice/Provisioning Profiles"
+          cp "$PROFILE" "$HOME/Library/MobileDevice/Provisioning Profiles/"
+
+      - name: Archive (signed)
+        run: |
+          xcodebuild \
+            -project AndroidEmulator.xcodeproj \
+            -scheme AndroidEmulator \
+            -configuration Release \
+            -sdk iphoneos \
+            -archivePath build/AndroidEmulator.xcarchive \
+            -allowProvisioningUpdates \
+            DEVELOPMENT_TEAM="$TEAM_ID" \
+            CODE_SIGN_STYLE=Automatic \
+            archive
+
+      - name: Export signed IPA
+        run: |
+          METHOD="${EXPORT_METHOD:-development}"
+          printf '%s\n' \
+            '<?xml version="1.0" encoding="UTF-8"?>' \
+            '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">' \
+            '<plist version="1.0">' \
+            '<dict>' \
+            "  <key>method</key><string>${METHOD}</string>" \
+            "  <key>teamID</key><string>${TEAM_ID}</string>" \
+            '  <key>signingStyle</key><string>automatic</string>' \
+            '  <key>compileBitcode</key><false/>' \
+            '</dict>' \
+            '</plist>' > build/ExportOptions.plist
+
+          xcodebuild -exportArchive \
+            -archivePath build/AndroidEmulator.xcarchive \
+            -exportPath build/export \
+            -exportOptionsPlist build/ExportOptions.plist \
+            -allowProvisioningUpdates
+
+      - name: Upload signed IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: AndroidEmulator-signed-ipa
+          path: AndroidEmulatorIOS/build/export/*.ipa
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Job summary
+        run: |
+          {
+            echo "### iOS IPA built (signed) :white_check_mark:"
+            echo ""
+            echo "- Artifact: **AndroidEmulator-signed-ipa** (method: ${EXPORT_METHOD:-development})"
+          } >> "$GITHUB_STEP_SUMMARY"
